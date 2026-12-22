@@ -4,6 +4,73 @@ AstroKit follows semantic versioning; while it is 0.x, a minor release may
 change numbers. Apps pin `upToNextMinor`, so they opt in to each minor release
 explicitly.
 
+## 0.2.2 — 2026-12-22
+
+Accuracy fix for sun events in the Arctic weeks around the midnight sun. **Sun
+event numbers change** (a patch release, so apps pinned `upToNextMinor` to 0.2
+pick it up); the public API is unchanged. Found while moving Otta to AstroKit
+(Otta PR #139, `docs/LEGAL_HOURS_CHECK.md`), where the times set legal hunting
+hours.
+
+### Fixed
+
+- **Sunrise, sunset and twilight use the sun's position at the event.** 0.2.x
+  took the declination and equation of time once, at the day's solar noon. Near
+  the midnight sun the events lie 10–11 h from noon and the sun crosses the
+  horizon at a grazing angle, so both events came out up to **5.7 min early in
+  spring and 4.2 min late in late summer** against USNO (Kiruna 2026-05-25
+  −5.2/−5.7, Tromsø 2026-07-30 +4.2/+4.0), and up to **26 min** on the day next
+  to a polar period. Each crossing is now solved separately: from the
+  solar-noon estimate, re-solved with the elements at the estimated event time
+  until it moves less than 0.1 s, with bisection where the sun grazes the
+  horizon. Every reference case is now within 0.8 min of USNO (1.8 min on the
+  day next to a polar period). Affects `sunTimes`, `twilightTimes`,
+  `twilightBoundaries`, `goldenHourTimes`, `eventTime`,
+  `eventTimeClampingPolar`, `upcomingSunEvents`/`nextSunEvent`. Solar noon,
+  elevation, position, `sunPath`, `subsolarPoint` and `daylightHours` are
+  unchanged.
+- **A crossing that happens is no longer dropped.** Whether a crossing exists
+  is decided from the sun's actual height at noon and at the lower culmination
+  (noon ± 12 h), so polar classification agrees with the times returned. Kiruna
+  2026-05-27 (sun rises 00:54, then does not set): `eventTime` and
+  `eventTimeClampingPolar` now return the 00:54 sunrise (0.2.1: none, and the
+  clamp gave solar noon − 12 h, 00:36), `twilightBoundaries.sunrise` is
+  set with `sunset` nil, and `upcomingSunEvents` lists it. `sunTimes` stays nil
+  and `polarState` is `.polarDay` (classified by the noon sun), so
+  `polarState == nil` still exactly when `sunTimes != nil`.
+- `polarState`/`polarCondition` change on such days where 0.2.1 found two
+  crossings from the noon declination that do not both happen: Rovaniemi
+  2026-07-06 and Longyearbyen 2026-04-18 are now polar day (as USNO has them).
+
+### How much numbers move
+
+Every day of 2026 at 12 places (see README "0.2.2 behaviour vs 0.2.1"):
+sunrise/sunset below 55° p50 15 s, max 38 s; at Stockholm/Oslo up to 55 s;
+at 60° and above p50 52 s, p95 2.9 min, max 26 min (days next to a polar
+period). Civil twilight: below 55° max 44 s; at 60° and above p95 3.5 min,
+max 16 min.
+
+### Tests
+
+- Added `ArcticSunEvents022Tests.swift`: USNO reference times for 15 days in
+  the midnight-sun weeks (±1 min), 4 days next to a polar period (±2 min),
+  Kiruna 2026-05-27's lone sunrise, lone crossings at Kiruna, Rovaniemi and
+  Longyearbyen, Kiruna civil twilight near midnight, four mid-latitude rows,
+  and a year-long consistency check of polar state against the crossings at
+  Kiruna, Tromsø and Longyearbyen.
+- No existing expectation changed; all 163 XCTest cases and the Swift Testing
+  suites pass (also under `TZ=America/Los_Angeles` and `Pacific/Kiritimati`).
+  The largest move under an existing assertion is 0.5 min (Stockholm
+  2026-10-25, `test_sunTimes_stockholmAutumnDSTChangeDay_matchesNOAA`; USNO
+  06:50/16:13, 0.2.1 +0.0/+0.5 min, 0.2.2 −0.5/+0.0 min).
+
+### Apps
+
+- Otta: re-run `LegalHoursReferenceTests`; its 6-minute midnight-sun tolerance
+  can be tightened to 1 minute.
+- Equinox Android: port the per-event iteration to `SolarCalculator.kt` along
+  with the 0.2 changes.
+
 ## 0.2.1 — 2026-11-26
 
 Additive only: no number changes. Moves code Equinox kept in its app, widget
