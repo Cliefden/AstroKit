@@ -22,7 +22,10 @@ call, so in most files adopting it only means adding `import AstroKit`.
 implementations disagreed, 0.1 kept Equinox's math; 0.2 adopts Lunker's, which
 is more accurate in every place they differed (see "0.2 behaviour vs 0.1").
 A differential harness that compiles Lunker's original files next to AstroKit
-shows identical results for every function Lunker calls (see "Lunker").
+0.2 shows identical results for every function Lunker calls (see "Lunker").
+**0.2.2** then evaluates the sun at each sunrise/sunset/twilight crossing
+instead of at solar noon, which fixes errors of up to ~6 min (26 min next to a
+polar period) in the midnight-sun weeks; see "0.2.2 behaviour vs 0.2.1".
 
 The **Kotlin port in Equinox Android (`EquinoxAndroid/`) stays separate.** It is
 not generated from this package. When an algorithm changes here, port the change
@@ -40,14 +43,14 @@ math**, so it diverges from 0.2 until it is ported (see "Equinox").
 | `lastEquinox/nextEquinox/lastSolstice/nextSolstice` | |
 | `solsticeMirrorDate(for:)` | The date with the same daylight on the other side of the next solstice. |
 | `sunTimes(date:latitude:longitude:timeZone:) -> SunTimes?` | Sunrise, sunset, solar noon and `daylightDuration` on the location's calendar day. Returns nil at the poles. |
-| `upcomingSunEvents(after:until:…timeZone:days:) -> [SunEvent]`, `nextSunEvent(after:…)` | **0.2.1.** Sunrises and sunsets strictly after an instant, in time order, from the day before through `days` local days ahead (default 3), optionally cut off at `until`. Empty during a polar period longer than the window. |
-| `polarState(...) -> PolarState?` | `.polarDay` / `.polarNight` (Lunker naming). Non-nil exactly when `sunTimes` is nil. |
+| `upcomingSunEvents(after:until:…timeZone:days:) -> [SunEvent]`, `nextSunEvent(after:…)` | **0.2.1.** Sunrises and sunsets strictly after an instant, in time order, from the day before through `days` local days ahead (default 3), optionally cut off at `until`. Empty during a polar period longer than the window. Since 0.2.2 also lists the lone sunrise or sunset on the first or last day of a polar period. |
+| `polarState(...) -> PolarState?` | `.polarDay` / `.polarNight` (Lunker naming). Non-nil exactly when `sunTimes` is nil. A day with only one horizon crossing (first/last day of a polar period) is polar, classified by the sun at solar noon; `eventTime` still returns that crossing. |
 | `polarCondition(...) -> PolarCondition?` | `.midnightSun` / `.polarNight` (Equinox naming). Same answer as `polarState`. |
 | `twilightTimes(...) -> TwilightTimes?` | Civil 96°, nautical 102°, astronomical 108°. `sunrise`/`sunset` are non-optional, so it returns nil when the sun does not rise. |
-| `twilightBoundaries(...) -> TwilightBoundaries?` | **0.2.** Lunker's all-optional shape: also reports twilight during polar night. Nil only when no boundary is crossed. |
+| `twilightBoundaries(...) -> TwilightBoundaries?` | **0.2.** Lunker's all-optional shape: also reports twilight during polar night. Nil only when no boundary is crossed. Since 0.2.2 `sunrise`/`sunset` are reported individually, so on the first or last day of a polar period one of them can be set without the other. |
 | `goldenHourTimes(...) -> GoldenHourTimes?` | Blue hour −6°…−4°, golden hour −4°…+6°, with durations. Since 0.2 also reported on polar-night days (each boundary optional). |
 | `eventTime(date:…zenith:isSunrise:timeZone:) -> Date?` | Crossing time for any zenith angle. |
-| `eventTimeClampingPolar(...) -> Date` | From Otta. Never nil: in polar day it returns noon ± 12 h, in polar night it returns solar noon. Used for legal hunting hours. |
+| `eventTimeClampingPolar(...) -> Date` | From Otta. Never nil: when the crossing does not happen in its half of the day it returns noon ± 12 h if the sun stays above, solar noon if it stays below. Used for legal hunting hours. |
 | `solarElevation(at:…)`, `solarPosition(at:…) -> SunPosition` | Elevation, plus azimuth clockwise from north. |
 | `sunPath(date:…intervalMinutes:timeZone:)` | Sun positions sampled from local midnight to the next local midnight (23/25 h on DST days). |
 | `maxSolarElevation`, `estimateUVIndex(elevation:)`, `uvLevel(from:)`, `UVLevel` | `UVLevel.symbolName` (**0.2.1**): an SF Symbol per level. `UVLevel.color` is a colour name, because the package doesn't import SwiftUI. |
@@ -127,14 +130,26 @@ anyway. The package has no string catalog of its own.
 
 ## Accuracy notes
 
-- **Sun:** NOAA's low-precision series. Sunrise and sunset are within about
-  1–2 min of USNO/NOAA at mid-latitudes, as covered by the tests. Per-day
-  results (sun times, polar state, twilight, golden hour, event times) are
-  anchored to the **location's calendar day** in the `timeZone` you pass, with
-  declination and the equation of time evaluated at that day's **solar noon**;
-  they do not depend on the time of day passed in or on the device time zone,
-  and are exact on 23 h/25 h DST days. Elevation, position and the subsolar
-  point evaluate declination and the equation of time at the **exact instant**.
+- **Sun:** NOAA's low-precision series. Against USNO (rounded to the minute)
+  on the 57 sampled place-days of Otta's legal-hours check (13 places, 48° to
+  70° N, all seasons including the Arctic midnight-sun weeks) plus four more
+  Arctic days, sunrise and sunset are within **0.8 min**, and civil twilight
+  near local midnight at Kiruna within 0.4 min. On the days next to a polar
+  period, when the sun grazes the horizon around local midnight, they are
+  within **1.8 min** (0.2.1: up to 5.7 min in the midnight-sun weeks and up to
+  26 min next to a polar period). Per-day results (sun times, polar
+  state, twilight, golden hour, event times) are anchored to the **location's
+  calendar day** in the `timeZone` you pass: solar noon uses declination and the
+  equation of time at that day's solar noon, and since 0.2.2 each crossing
+  (sunrise, sunset, every twilight and golden/blue-hour boundary) uses them **at
+  the crossing itself**, solved by iterating from the noon estimate (bisection
+  where the sun grazes). Rising crossings are looked for between the preceding
+  lower culmination (noon − 12 h) and noon, setting ones between noon and noon
+  + 12 h, so a sunset after local midnight belongs to the previous day, and
+  polar state agrees with the crossings found. Results do not depend on the
+  time of day passed in or on the device time zone, and are exact on 23 h/25 h
+  DST days. Elevation, position and the subsolar point evaluate declination
+  and the equation of time at the **exact instant**.
   `daylightHours(latitude:date:)` still uses 0 h UT of the UTC date (it has no
   longitude). Equinoxes and solstices use Meeus' mean-JDE polynomials, with
   results truncated to the minute. That is within about 1–2 min of USNO for
@@ -154,6 +169,37 @@ anyway. The package has no string catalog of its own.
   extended before `eclipseTableCoverageEnd` (2035-09-02 01:56 UT).
 - Time zones: pass the **location's** `TimeZone` to every per-day function.
   `Calendar` arithmetic is always Gregorian.
+
+## 0.2.2 behaviour vs 0.2.1
+
+Measured with a harness that compiled 0.2.1's `SolarCalculator.swift` next to
+0.2.2: every day of 2026 at Stockholm, Oslo, Munich, London, New York, Sydney,
+Honolulu, Kiruna, Tromsø, Rovaniemi, Anchorage and Longyearbyen, each in its
+own time zone, comparing `eventTime` for sunrise/sunset (zenith 90.833°) and
+civil twilight (96°).
+
+| Quantity | Below 55° | 55°–60° (Stockholm, Oslo) | 60° and above |
+|---|---|---|---|
+| Sunrise/sunset | p50 15 s, p95 32 s, max 38 s | max 55 s (Oslo, August) | p50 52 s, p95 2.9 min, max 26 min (Longyearbyen, the day before the midnight sun) |
+| Civil twilight | p50 16 s, p95 37 s, max 44 s | max 83 s (Oslo, late May) | p50 55 s, p95 3.5 min, max 16 min |
+| Solar noon | unchanged | unchanged | unchanged |
+
+- The shift is largest near the equinoxes and in the weeks around a polar
+  period, when the declination changes fastest and (at high latitude) the sun
+  crosses the horizon at a grazing angle. At every place and date compared to
+  USNO the new value is as close or closer (see "Accuracy notes").
+- **Days with one crossing:** on the first or last day of a polar period the
+  sun can rise without setting (or set without rising) within the day.
+  `eventTime`, `eventTimeClampingPolar` (for that crossing),
+  `twilightBoundaries` and `upcomingSunEvents` now return that crossing;
+  `sunTimes` stays nil and `polarState` says `.polarDay` (or `.polarNight`) by
+  the noon sun. In 2026 this changed `polarState` on 2 of 4 380 place-days
+  (Rovaniemi 2026-07-06 and Longyearbyen 2026-04-18 become polar day, as USNO
+  has them); `eventTime` nil-ness changed on 8 sunrise/sunset and 10 civil
+  twilight place-days, all next to a polar period.
+- `goldenHourTimes` moves like civil twilight. `solarElevation`,
+  `solarPosition`, `sunPath`, `subsolarPoint`, `daylightHours`,
+  `maxSolarElevation` and the moon are unchanged.
 
 ## 0.2 behaviour vs 0.1
 
@@ -207,7 +253,9 @@ file, and adding `import AstroKit` wherever the types are used.
 
 ### Lunker: easy, no behaviour change
 
-0.2 is Lunker's math. A throwaway differential harness compiled Lunker's three
+0.2 is Lunker's math. (0.2.2 then moves sunrise, sunset, twilight and golden
+hour as described in "0.2.2 behaviour vs 0.2.1"; the comparison below is of
+0.2.0/0.2.1.) A throwaway differential harness compiled Lunker's three
 original files (unchanged copies, checksums verified) next to AstroKit 0.2 and
 compared every function Lunker calls, for every day of 2026 at Stockholm, New
 York, Sydney, Tromsø, Kiruna and Honolulu (each with its own time zone; four
@@ -379,4 +427,6 @@ Sources/AstroKit/Solunar.swift              Knight solunar periods (Lunker, scor
 Tests/AstroKitTests/Equinox/                Equinox's Solar/Moon XCTest suites + fixtures (eight tests re-baselined for 0.2)
 Tests/AstroKitTests/AdditionsTests.swift    Swift Testing suites for the added API (from Lunker/Otta)
 Tests/AstroKitTests/LunkerPortTests.swift   Lunker's astronomy tests, ported to Swift Testing
+Tests/AstroKitTests/Additions021Tests.swift 0.2.1 additions (upcoming sun events, distances, eclipse paths)
+Tests/AstroKitTests/ArcticSunEvents022Tests.swift  0.2.2 USNO regression tests for the midnight-sun weeks
 ```

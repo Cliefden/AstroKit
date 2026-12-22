@@ -7,8 +7,10 @@ import Foundation
 /// Lunker (`polarState`, `twilightBoundaries`) and Otta
 /// (`eventTimeClampingPolar`). Since 0.2 the numbers follow Lunker's
 /// implementation: per-day results are anchored to the location's calendar
-/// day with declination/equation of time taken at solar noon, and
-/// position/elevation/subsolar queries evaluate them at the exact instant.
+/// day, and position/elevation/subsolar queries evaluate declination and the
+/// equation of time at the exact instant. Since 0.2.2 each sunrise, sunset
+/// and twilight crossing also uses the sun's elements at the event itself
+/// (iterated from the solar-noon estimate), not at solar noon.
 ///
 /// All members are static and pure; the only state is a lock-guarded cache of
 /// equinox/solstice dates per year.
@@ -311,8 +313,10 @@ public struct SolarCalculator: Sendable {
     /// on every day, including 23 h/25 h DST-transition days. The zone only
     /// picks *which* date (a whole-day shift for zones far from their
     /// meridian, e.g. UTC+14 at −157°), so the result does not depend on the
-    /// time of day passed in, nor on the device time zone. Declination and the
-    /// equation of time are evaluated at that day's solar noon.
+    /// time of day passed in, nor on the device time zone. `elements` are the
+    /// declination and equation of time at that day's solar noon: they give
+    /// solar noon itself and the first estimate of each crossing, which
+    /// `crossing` then refines with the elements at the event.
     private static func dayAnchor(for date: Date, longitude: Double, timeZone: TimeZone) -> DayAnchor {
         let comps = calendar(in: timeZone).dateComponents([.year, .month, .day], from: date)
         let jd0 = julianDay(year: comps.year ?? 2000, month: comps.month ?? 1, day: comps.day ?? 1)
@@ -336,10 +340,87 @@ public struct SolarCalculator: Sendable {
         return (cos(zenith * rad) / (cos(latRad) * cos(decRad))) - tan(latRad) * tan(decRad)
     }
 
-    /// Event instant for hour angle `ha` (degrees; negative = morning).
-    private static func instant(_ anchor: DayAnchor, longitude: Double, hourAngle ha: Double) -> Date {
-        let utcMinutes = 720 - 4 * longitude - anchor.elements.eqTime + 4 * ha
+    /// Event instant for hour angle `ha` (degrees; negative = morning), with
+    /// the equation of time taken from `elements` (default: the day's noon).
+    private static func instant(_ anchor: DayAnchor, longitude: Double, hourAngle ha: Double, elements: SolarElements? = nil) -> Date {
+        let utcMinutes = 720 - 4 * longitude - (elements ?? anchor.elements).eqTime + 4 * ha
         return anchor.midnightUTC.addingTimeInterval(utcMinutes * 60)
+    }
+
+    /// Cosine of the sun's (geometric) zenith angle at the instant `t`, with
+    /// declination and equation of time evaluated at `t`.
+    private static func cosZenith(at t: Date, latitude: Double, longitude: Double) -> Double {
+        let elements = solarElements(at: t)
+        let utcMinutes = (t.timeIntervalSince1970 / 60).truncatingRemainder(dividingBy: 1440)
+        let hourAngle = (utcMinutes + elements.eqTime + 4 * longitude) / 4 - 180
+        let latRad = latitude * rad
+        let decRad = elements.declin * rad
+        return sin(latRad) * sin(decRad) + cos(latRad) * cos(decRad) * cos(hourAngle * rad)
+    }
+
+    /// Where the sun stands relative to `zenith` across one half of an
+    /// anchored day, and the crossing within it if there is one.
+    private enum Crossing {
+        /// The sun's centre crosses `zenith` at this instant.
+        case at(Date)
+        /// No crossing in this half-day: the sun stays above `zenith`.
+        case alwaysAbove
+        /// No crossing in this half-day: the sun stays below `zenith`.
+        case alwaysBelow
+    }
+
+    /// The instant the sun's centre crosses `zenith` on an anchored day:
+    /// rising between the preceding lower culmination (solar noon − 12 h) and
+    /// solar noon, setting between solar noon and the following lower
+    /// culmination (solar noon + 12 h). The two halves of consecutive days
+    /// tile time, so every crossing belongs to exactly one day.
+    ///
+    /// Declination and the equation of time are evaluated **at the event
+    /// itself**: starting from the solar-noon estimate, the event time is
+    /// re-solved with the sun's elements at the previous estimate until it
+    /// moves by less than 0.1 s. Near the midnight sun the events lie 10–11 h
+    /// from noon and the sun crosses at a grazing angle, where noon elements
+    /// alone are off by up to ~6 minutes. Where the fixed-point iteration does
+    /// not settle (grazing crossings), the crossing is bisected instead.
+    /// Whether a crossing exists is decided from the sun's actual height at
+    /// noon and at the lower culmination, so polar classification agrees with
+    /// the times returned.
+    private static func crossing(anchor: DayAnchor, latitude: Double, longitude: Double, zenith: Double, isSunrise: Bool) -> Crossing {
+        let target = cos(zenith * rad)
+        // > 0: the sun's centre is above the `zenith` circle.
+        func height(_ t: Date) -> Double { cosZenith(at: t, latitude: latitude, longitude: longitude) - target }
+
+        let noon = instant(anchor, longitude: longitude, hourAngle: 0)
+        let culmination = instant(anchor, longitude: longitude, hourAngle: isSunrise ? -180 : 180)
+        let atNoon = height(noon)
+        let atCulmination = height(culmination)
+        if (atNoon > 0) == (atCulmination > 0) {
+            return atNoon > 0 ? .alwaysAbove : .alwaysBelow
+        }
+
+        // Fixed-point iteration with the elements at the estimated event time.
+        var elements = anchor.elements
+        var estimate: Date?
+        for _ in 0..<10 {
+            let cosHA = cosHourAngle(zenith: zenith, latitude: latitude, declination: elements.declin)
+            guard cosHA >= -1, cosHA <= 1 else { break }
+            let ha = acos(cosHA) * deg
+            let next = instant(anchor, longitude: longitude, hourAngle: isSunrise ? -ha : ha, elements: elements)
+            if let previous = estimate, abs(next.timeIntervalSince(previous)) < 0.1 {
+                return .at(next)
+            }
+            estimate = next
+            elements = solarElements(at: next)
+        }
+
+        // Bisection on the sun's height between noon and the lower culmination.
+        var above = noon, below = culmination
+        if atNoon <= 0 { swap(&above, &below) }
+        while abs(below.timeIntervalSince(above)) > 0.05 {
+            let mid = above.addingTimeInterval(below.timeIntervalSince(above) / 2)
+            if height(mid) > 0 { above = mid } else { below = mid }
+        }
+        return .at(above.addingTimeInterval(below.timeIntervalSince(above) / 2))
     }
 
     // MARK: - Sunrise/Sunset Calculations (NOAA Algorithm)
@@ -371,14 +452,22 @@ public struct SolarCalculator: Sendable {
 
     /// Whether the sun stays up (`.polarDay`) or down (`.polarNight`) all day,
     /// judged by the same refracted-horizon threshold (zenith 90.833°) and the
-    /// same declination as `sunTimes`, so it is non-nil exactly when `sunTimes`
+    /// same crossings as `sunTimes`, so it is non-nil exactly when `sunTimes`
     /// is nil. Returns nil when the sun rises and sets normally that day.
+    ///
+    /// On the first or last day of a polar period the sun may cross the
+    /// horizon only once (e.g. it rises shortly after local midnight and then
+    /// does not set). Such a day counts as polar by where the sun is at solar
+    /// noon; `eventTime` still returns the one crossing that happens.
     public static func polarState(date: Date, latitude: Double, longitude: Double, timeZone: TimeZone = .current) -> PolarState? {
         let anchor = dayAnchor(for: date, longitude: longitude, timeZone: timeZone)
-        let cosHA = cosHourAngle(zenith: 90.833, latitude: latitude, declination: anchor.elements.declin)
-        if cosHA < -1 { return .polarDay }
-        if cosHA > 1 { return .polarNight }
-        return nil
+        return polarState(anchor: anchor, latitude: latitude, longitude: longitude)
+    }
+
+    private static func polarState(anchor: DayAnchor, latitude: Double, longitude: Double) -> PolarState? {
+        if sunTimes(anchor: anchor, latitude: latitude, longitude: longitude) != nil { return nil }
+        let noon = instant(anchor, longitude: longitude, hourAngle: 0)
+        return cosZenith(at: noon, latitude: latitude, longitude: longitude) > cos(90.833 * rad) ? .polarDay : .polarNight
     }
 
     /// Sunrise, sunset and solar noon on the local calendar day (in
@@ -408,8 +497,9 @@ public struct SolarCalculator: Sendable {
     /// local calendar days (in `timeZone`) from the day before `date` through
     /// `days` days after it. Starting a day early catches a sunset that falls
     /// after local midnight at high latitudes. Pass `until` to drop events after
-    /// it. Days in polar day or polar night add nothing, so the result is empty
-    /// during a long polar period.
+    /// it. Every crossing that happens is listed, including the lone sunrise
+    /// or sunset on the first or last day of a polar period; the result is
+    /// empty during a polar period longer than the window.
     public static func upcomingSunEvents(
         after date: Date,
         until end: Date? = nil,
@@ -424,11 +514,17 @@ public struct SolarCalculator: Sendable {
         var events: [SunEvent] = []
         for offset in -1...max(days, 0) {
             guard let dayStart = calendar.date(byAdding: .day, value: offset, to: today),
-                  let midday = calendar.date(byAdding: .hour, value: 12, to: dayStart),
-                  let times = sunTimes(date: midday, latitude: latitude, longitude: longitude, timeZone: timeZone)
+                  let midday = calendar.date(byAdding: .hour, value: 12, to: dayStart)
             else { continue }
-            events.append(SunEvent(kind: .sunrise, time: times.sunrise))
-            events.append(SunEvent(kind: .sunset, time: times.sunset))
+            let anchor = dayAnchor(for: midday, longitude: longitude, timeZone: timeZone)
+            // Each crossing on its own: on the first or last day of a polar
+            // period the sun can rise without setting (or the reverse).
+            for kind in SunEvent.Kind.allCases {
+                if let time = sunTimeForZenith(anchor: anchor, latitude: latitude, longitude: longitude,
+                                               zenith: 90.833, isSunrise: kind == .sunrise) {
+                    events.append(SunEvent(kind: kind, time: time))
+                }
+            }
         }
         return events
             .filter { event in event.time > date && (end.map { event.time <= $0 } ?? true) }
@@ -448,12 +544,12 @@ public struct SolarCalculator: Sendable {
     }
 
     private static func sunTimes(anchor: DayAnchor, latitude: Double, longitude: Double) -> SunTimes? {
-        let cosHA = cosHourAngle(zenith: 90.833, latitude: latitude, declination: anchor.elements.declin)
-        if cosHA > 1 || cosHA < -1 { return nil }
-        let ha = acos(cosHA) * deg
+        guard case .at(let sunrise) = crossing(anchor: anchor, latitude: latitude, longitude: longitude, zenith: 90.833, isSunrise: true),
+              case .at(let sunset) = crossing(anchor: anchor, latitude: latitude, longitude: longitude, zenith: 90.833, isSunrise: false)
+        else { return nil }
         return SunTimes(
-            sunrise: instant(anchor, longitude: longitude, hourAngle: -ha),
-            sunset: instant(anchor, longitude: longitude, hourAngle: ha),
+            sunrise: sunrise,
+            sunset: sunset,
             solarNoon: instant(anchor, longitude: longitude, hourAngle: 0)
         )
     }
@@ -463,7 +559,8 @@ public struct SolarCalculator: Sendable {
     /// Twilight boundaries for one local day with every field optional
     /// (Lunker's shape). During polar night `sunrise`/`sunset` are nil yet
     /// civil or nautical twilight may still occur; during polar day the sun
-    /// may never sink low enough for some (or any) boundaries.
+    /// may never sink low enough for some (or any) boundaries. On the first or
+    /// last day of a polar period only one of `sunrise`/`sunset` may be set.
     public struct TwilightBoundaries: Sendable, Hashable {
         public let astronomicalDawn: Date?
         public let nauticalDawn: Date?
@@ -525,13 +622,12 @@ public struct SolarCalculator: Sendable {
         func time(_ zenith: Double, _ isSunrise: Bool) -> Date? {
             sunTimeForZenith(anchor: anchor, latitude: latitude, longitude: longitude, zenith: zenith, isSunrise: isSunrise)
         }
-        let st = sunTimes(anchor: anchor, latitude: latitude, longitude: longitude)
         let result = TwilightBoundaries(
             astronomicalDawn: time(108, true),
             nauticalDawn: time(102, true),
             civilDawn: time(96, true),
-            sunrise: st?.sunrise,
-            sunset: st?.sunset,
+            sunrise: time(90.833, true),
+            sunset: time(90.833, false),
             civilDusk: time(96, false),
             nauticalDusk: time(102, false),
             astronomicalDusk: time(108, false)
@@ -592,15 +688,16 @@ public struct SolarCalculator: Sendable {
 
     /// Sun time for a specific zenith angle on an anchored day.
     private static func sunTimeForZenith(anchor: DayAnchor, latitude: Double, longitude: Double, zenith: Double, isSunrise: Bool, clampPolar: Bool = false) -> Date? {
-        var cosHA = cosHourAngle(zenith: zenith, latitude: latitude, declination: anchor.elements.declin)
-        if cosHA > 1 || cosHA < -1 {
-            guard clampPolar else { return nil }
-            // cosHA < -1: sun always above zenith → ha = 180° (±12 h from noon).
-            // cosHA > 1: sun always below zenith → ha = 0° (event at solar noon).
-            cosHA = min(1, max(-1, cosHA))
+        switch crossing(anchor: anchor, latitude: latitude, longitude: longitude, zenith: zenith, isSunrise: isSunrise) {
+        case .at(let time):
+            return time
+        case .alwaysAbove:
+            // Sun above zenith all half-day → ha = 180° (±12 h from noon).
+            return clampPolar ? instant(anchor, longitude: longitude, hourAngle: isSunrise ? -180 : 180) : nil
+        case .alwaysBelow:
+            // Sun below zenith all half-day → ha = 0° (event at solar noon).
+            return clampPolar ? instant(anchor, longitude: longitude, hourAngle: 0) : nil
         }
-        let ha = acos(cosHA) * deg
-        return instant(anchor, longitude: longitude, hourAngle: isSunrise ? -ha : ha)
     }
 
     // MARK: - Solar Elevation and UV Index
